@@ -1,0 +1,602 @@
+#include <Arduino.h>
+#include <SoftwareSerial.h>
+#include <DFRobotDFPlayerMini.h>
+#include <U8g2lib.h>
+#include <Wire.h>
+#include <EEPROM.h>
+#include "OneButton.h"
+
+// ─── Pins ─────────────────────────────────────────────────────────────────────
+#define PIN_PREV  2
+#define PIN_SEL   5
+#define PIN_NEXT  8
+
+// ─── How often the progress bar refreshes while playing (ms) ─────────────────
+// Longer = more responsive buttons. 500ms is a good balance.
+#define PROGRESS_REFRESH_MS 500UL
+
+#define FALLBACK_DURATION_S 180
+
+// ─── State ────────────────────────────────────────────────────────────────────
+uint8_t  sMenuSelection      = 1;   // start on player screen
+uint8_t  selection           = 2;   // pre-select the play button
+bool     updateScreen        = true;
+bool     inSideMenuSelection = false; // go straight into player, no extra click
+
+uint8_t  filecounts  = 0;
+uint8_t  volume      = 20;
+uint8_t  folder      = 1;
+uint8_t  file        = 1;
+uint8_t  eq          = 0;
+bool     playing     = false;
+
+unsigned long trackStartTime  = 0;
+unsigned long pausedElapsed   = 0;
+uint16_t      trackDurationS  = FALLBACK_DURATION_S;
+unsigned long lastProgressDraw = 0;
+
+// ─── Objects ──────────────────────────────────────────────────────────────────
+OneButton PreviousBTN(PIN_PREV, true);
+OneButton PlayBTN    (PIN_SEL,  true);
+OneButton NextBTN    (PIN_NEXT, true);
+
+SoftwareSerial      dfSerial(12, 13);
+DFRobotDFPlayerMini myDFPlayer;
+U8G2_SH1106_128X64_NONAME_1_HW_I2C u8g2(U8G2_R0, U8X8_PIN_NONE);
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  XBM bitmaps  (8×8, LSB = leftmost pixel in row)
+//
+//  To visualise: write the byte in binary, then read right-to-left for pixels.
+//  e.g. 0b00000111 -> pixels: 1 1 1 0 0 0 0 0  (three lit on the left)
+// ─────────────────────────────────────────────────────────────────────────────
+
+// ⏮  skip to previous — solid left bar + filled left triangle
+//  Col: 01234567
+//  Row0: # # . . . . . .   bar cols 0-1, triangle tip col 2
+//  Row1: # # # . . . . .
+//  Row2: # # # # . . . .
+//  Row3: # # # # # . . .   widest
+//  Row4: # # # # . . . .
+//  Row5: # # # . . . . .
+//  Row6: # # . . . . . .
+static const uint8_t PROGMEM bmp_prev[8] = {
+  0b00000011,
+  0b00000111,
+  0b00001111,
+  0b00011111,
+  0b00001111,
+  0b00000111,
+  0b00000011,
+  0b00000000
+};
+
+// ▶  play — right-pointing solid triangle
+static const uint8_t PROGMEM bmp_play[8] = {
+  0b00000001,
+  0b00000011,
+  0b00000111,
+  0b00001111,
+  0b00000111,
+  0b00000011,
+  0b00000001,
+  0b00000000
+};
+
+// ❚❚  pause — two solid vertical bars
+//  cols 1-2 lit, cols 4-5 lit
+static const uint8_t PROGMEM bmp_pause[8] = {
+  0b00110110,
+  0b00110110,
+  0b00110110,
+  0b00110110,
+  0b00110110,
+  0b00110110,
+  0b00110110,
+  0b00000000
+};
+
+// ⏭  skip to next — filled right triangle + solid right bar
+//  Col: 01234567
+//  Row0: . . . . . # # .   triangle tip + bar cols 6-7
+//  Row1: . . . . # # # .
+//  Row2: . . . # # # # .
+//  Row3: . . # # # # # .   widest
+//  Row4: . . . # # # # .
+//  Row5: . . . . # # # .
+//  Row6: . . . . . # # .
+static const uint8_t PROGMEM bmp_next[8] = {
+  0b01100000,
+  0b01110000,
+  0b01111000,
+  0b01111100,
+  0b01111000,
+  0b01110000,
+  0b01100000,
+  0b00000000
+};
+
+// ↪  back/return — curved arrow pointing right-back
+//  Col: 01234567
+//  Row0: . . . . . . . .
+//  Row1: . . . # # # . .   top of arc
+//  Row2: . . # . . . # .   arc sides
+//  Row3: . # . . . . # .   arc sides
+//  Row4: . # # # # # # .   bottom bar
+//  Row5: . . . . . # . .   arrow tail going down
+//  Row6: . . . # # # . .   arrowhead pointing left
+static const uint8_t PROGMEM bmp_back[8] = {
+  0b00000000,
+  0b00111000,
+  0b01000100,
+  0b01000010,
+  0b01111110,
+  0b00100000,
+  0b00111000,
+  0b00000000
+};
+
+// ♪  music note
+static const uint8_t PROGMEM bmp_note[8] = {
+  0b01111100,
+  0b01000100,
+  0b01100100,
+  0b00100100,
+  0b00100111,
+  0b00000111,
+  0b00000110,
+  0b00000000
+};
+
+// ⚙  gear — 8×8, teeth at top/bottom/left/right, ring in centre
+//  Col: 01234567
+//  Row0: . # . # . # . .    three teeth on top
+//  Row1: . # # # # # . .    top of ring
+//  Row2: # # . # # . # .    left tooth + ring gap + right tooth
+//  Row3: # # # . . # # .    ring walls + hollow centre
+//  Row4: # # . # # . # .    (mirror row2)
+//  Row5: . # # # # # . .    bottom of ring
+//  Row6: . # . # . # . .    three teeth on bottom
+//  Row7: . . . . . . . .
+static const uint8_t PROGMEM bmp_gear[8] = {
+  0b00101010,   // row0: bits 1,3,5 set  -> cols 1,3,5
+  0b00111110,   // row1: bits 1-5 set
+  0b01011010,   // row2: bits 1,3,4,6 -> cols 1,3,4,6  (side teeth)
+  0b01100110,   // row3: bits 1,2,5,6 -> ring walls, hollow 3,4
+  0b01011010,   // row4: mirror row2
+  0b00111110,   // row5: mirror row1
+  0b00101010,   // row6: mirror row0
+  0b00000000
+};
+
+inline void drawBmp(int16_t x, int16_t y, const uint8_t* bmp) {
+  u8g2.drawXBMP(x, y, 8, 8, bmp);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  EQ name — plain switch, no PROGMEM array trickery
+// ─────────────────────────────────────────────────────────────────────────────
+void printEQName(uint8_t e) {
+  switch (e) {
+    case 0: u8g2.print(F("Normal")); break;
+    case 1: u8g2.print(F("Pop"));    break;
+    case 2: u8g2.print(F("Rock"));   break;
+    case 3: u8g2.print(F("Jazz"));   break;
+    case 4: u8g2.print(F("Class"));  break;
+    case 5: u8g2.print(F("Bass"));   break;
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  Forward declarations
+// ─────────────────────────────────────────────────────────────────────────────
+void prevClicked();
+void playClicked();
+void nextClicked();
+void loadTrack();
+void startTrack();
+void resetAndPlayNext();
+void updateDFplayer();
+void updateDisplay();
+void drawPlayer();
+void drawSettings();
+void drawSideBar();
+void drawTopBar();
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  setup / loop
+// ─────────────────────────────────────────────────────────────────────────────
+void setup() {
+  Serial.begin(9600);
+  u8g2.begin();
+
+  u8g2.firstPage();
+  do {
+    drawBmp(60, 8, bmp_note);
+    u8g2.setFont(u8g2_font_glasstown_nbp_tf);
+    const char* t1 = "The iBrick ";
+    u8g2.setCursor((128 - u8g2.getStrWidth(t1)) / 2, 36);
+    u8g2.print(t1);
+    u8g2.setFont(u8g2_font_4x6_tf);
+    const char* t2 = "by The Noise Company";
+    u8g2.setCursor((128 - u8g2.getStrWidth(t2)) / 2, 48);
+    u8g2.print(t2);
+  } while (u8g2.nextPage());
+
+  PreviousBTN.attachClick(prevClicked);
+  PlayBTN    .attachClick(playClicked);
+  NextBTN    .attachClick(nextClicked);
+  PreviousBTN.setDebounceMs(50);
+  PlayBTN    .setDebounceMs(50);
+  NextBTN    .setDebounceMs(50);
+
+  dfSerial.begin(9600);
+  if (!myDFPlayer.begin(dfSerial))
+    Serial.println(F("SD card error!"));
+
+  volume = EEPROM.read(0); if (volume > 30)  volume = 20;
+  eq     = EEPROM.read(1); if (eq > 5)       eq     = 0;
+  // Always start on track 1 — don't restore file from EEPROM on boot
+  file   = 1;
+
+  delay(1000);
+  myDFPlayer.volume(volume);
+  delay(500);
+  filecounts = myDFPlayer.readFileCountsInFolder(folder);
+  loadTrack();   // cue track 1, wait for user to press play
+}
+
+void loop() {
+  // ── Buttons first — always poll before anything blocking ──────────────────
+  PreviousBTN.tick();
+  PlayBTN    .tick();
+  NextBTN    .tick();
+
+  // ── DFPlayer serial (non-blocking) ────────────────────────────────────────
+  updateDFplayer();
+
+  // ── Only redraw on demand OR on progress timer ────────────────────────────
+  unsigned long now = millis();
+  if (playing && (now - lastProgressDraw >= PROGRESS_REFRESH_MS)) {
+    updateScreen    = true;
+    lastProgressDraw = now;
+  }
+
+  updateDisplay();
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  Track helpers
+// ─────────────────────────────────────────────────────────────────────────────
+
+// loadTrack: cue a track but do NOT play it. Called on boot and prev/next
+// when not already playing.
+void loadTrack() {
+  myDFPlayer.stop();           // stop anything playing
+  trackStartTime = 0;
+  pausedElapsed  = 0;
+  trackDurationS = FALLBACK_DURATION_S;
+  playing        = false;
+  updateScreen   = true;
+}
+
+// startTrack: actually begin playback (called when play button pressed,
+// or when auto-advancing after a track finishes while already playing).
+void startTrack() {
+  myDFPlayer.playFolder(folder, file);
+  trackStartTime = millis();
+  pausedElapsed  = 0;
+  trackDurationS = FALLBACK_DURATION_S;
+  playing        = true;
+  updateScreen   = true;
+}
+
+void resetAndPlayNext() {
+  file++;
+  EEPROM.write(2, file);
+  startTrack();   // auto-advance keeps playing
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  DFPlayer events
+// ─────────────────────────────────────────────────────────────────────────────
+void updateDFplayer() {
+  if (!myDFPlayer.available()) return;
+  uint8_t type  = myDFPlayer.readType();
+  int     value = myDFPlayer.read();
+  switch (type) {
+    case DFPlayerPlayFinished:
+      if (file < filecounts) resetAndPlayNext();
+      break;
+    case DFPlayerFeedBack:
+      // value = duration in centiseconds (10ms units)
+      if (value > 0) {
+        uint16_t s = (uint16_t)(value / 100);
+        if (s > 0) trackDurationS = s;
+      }
+      break;
+    default: break;
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  Button handlers
+// ─────────────────────────────────────────────────────────────────────────────
+void prevClicked() {
+  updateScreen = true;
+  if (inSideMenuSelection) {
+    if (sMenuSelection < 2) sMenuSelection++;
+  } else if (sMenuSelection == 1) {
+    if (selection < 4) selection++;
+  } else {
+    if      (selection == 1 && volume < 30) volume++;
+    else if (selection == 2 && eq < 5)      eq++;
+  }
+}
+
+void nextClicked() {
+  updateScreen = true;
+  if (inSideMenuSelection) {
+    if (sMenuSelection > 1) sMenuSelection--;
+  } else if (sMenuSelection == 1) {
+    if (selection > 1) selection--;
+  } else {
+    if      (selection == 1 && volume > 0) volume--;
+    else if (selection == 2 && eq > 0)     eq--;
+  }
+}
+
+void playClicked() {
+  // Only the settings sidebar needs a click-to-enter step
+  if (inSideMenuSelection) {
+    inSideMenuSelection = false;
+    selection = 1;
+    updateScreen = true;
+    return;
+  }
+
+  if (sMenuSelection == 1) {
+    if (selection == 1 && file > 1) {
+      file--;
+      EEPROM.write(2, file);
+      startTrack();   // always play when skipping
+    } else if (selection == 2) {
+      if (playing) {
+        myDFPlayer.pause();
+        pausedElapsed += millis() - trackStartTime;
+      } else {
+        if (trackStartTime == 0) {
+          // First press — never played yet
+          myDFPlayer.playFolder(folder, file);
+          trackDurationS = FALLBACK_DURATION_S;
+        } else {
+          myDFPlayer.start();
+        }
+        trackStartTime = millis();
+      }
+      playing = !playing;
+    } else if (selection == 3 && file < filecounts) {
+      file++;
+      EEPROM.write(2, file);
+      startTrack();   // always play when skipping
+    } else if (selection == 4) {
+      // ↪ back from player — go to settings
+      sMenuSelection      = 2;
+      selection           = 1;
+      inSideMenuSelection = true;
+    }
+  } else {
+    if (selection == 1) {
+      myDFPlayer.volume(volume);
+      EEPROM.write(0, volume);
+      selection = 2;
+    } else if (selection == 2) {
+      myDFPlayer.EQ(eq);
+      EEPROM.write(1, eq);
+      selection = 4;
+    } else if (selection == 4) {
+      // ↪ back from settings — return to player with play button selected
+      sMenuSelection      = 1;
+      selection           = 2;
+      inSideMenuSelection = false;
+    }
+  }
+
+  updateScreen = true;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  Shared UI elements
+// ─────────────────────────────────────────────────────────────────────────────
+void drawTopBar() {
+  if (volume > 5)  drawBmp(112, 0, bmp_note);
+  if (volume > 15) drawBmp(120, 0, bmp_note);
+}
+
+void drawSideBar() {
+  u8g2.setFontMode(0);
+
+  if (sMenuSelection == 1 && inSideMenuSelection) {
+    u8g2.drawRBox(0, 11, 21, 22, 3);
+    u8g2.setDrawColor(0);
+  }
+  drawBmp(6, 14, bmp_note);
+  u8g2.setDrawColor(1);
+
+  if (sMenuSelection == 2 && inSideMenuSelection) {
+    u8g2.drawRBox(0, 34, 21, 22, 3);
+    u8g2.setDrawColor(0);
+  }
+  drawBmp(6, 37, bmp_gear);
+  u8g2.setDrawColor(1);
+
+  u8g2.drawLine(22, 0, 22, 64);
+}
+
+void updateDisplay() {
+  if (!updateScreen) return;
+  updateScreen = false;
+  u8g2.firstPage();
+  do {
+    if (sMenuSelection == 1) drawPlayer();
+    else                     drawSettings();
+  } while (u8g2.nextPage());
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  Player screen  — matches the reference image layout
+//
+//  Top:     track counter
+//  Middle:  |◄   ▶/⏸   ►|   BCK   (with filled highlight box on selection)
+//  Bottom:  elapsed ──────────── remaining    (thin line bar like the image)
+// ─────────────────────────────────────────────────────────────────────────────
+void drawPlayer() {
+  drawSideBar();
+  drawTopBar();
+
+  // Track counter
+  u8g2.setFont(u8g2_font_glasstown_nbp_tf);
+  u8g2.setCursor(26, 11);
+  u8g2.print(F("Trk "));
+  u8g2.print(file);
+  u8g2.print('/');
+  u8g2.print(filecounts);
+  u8g2.drawLine(26, 13, 127, 13);
+
+  // Transport row  — centred in the content area (x 26..127, mid=76)
+  // Icon centres:  prev=42  play=63  next=84  bck=108
+  // ── Transport buttons — order: ⏮  ▶/❚❚  ⏭  ↪ ──────────────────────────
+  // Spaced evenly across content area x=26..127
+  // Icon x positions: ⏮=33  ▶/❚❚=54  ⏭=75  ↪=100
+
+  const uint8_t iconY = 17;
+
+  // ⏮ Rewind (selection 1)
+  if (selection == 1 && !inSideMenuSelection) {
+    u8g2.drawRBox(31, 14, 14, 13, 2);
+    u8g2.setDrawColor(0);
+  }
+  drawBmp(33, iconY, bmp_prev);
+  u8g2.setDrawColor(1);
+
+  // ▶ / ❚❚  Play/Pause (selection 2)
+  if (selection == 2 && !inSideMenuSelection) {
+    u8g2.drawRBox(51, 12, 16, 16, 3);
+    u8g2.setDrawColor(0);
+  }
+  drawBmp(54, iconY, playing ? bmp_pause : bmp_play);
+  u8g2.setDrawColor(1);
+
+  // ⏭ Forward (selection 3)
+  if (selection == 3 && !inSideMenuSelection) {
+    u8g2.drawRBox(72, 14, 14, 13, 2);
+    u8g2.setDrawColor(0);
+  }
+  drawBmp(74, iconY, bmp_next);
+  u8g2.setDrawColor(1);
+
+  // ↪ Back (selection 4)
+  if (selection == 4 && !inSideMenuSelection) {
+    u8g2.drawRBox(96, 14, 14, 13, 2);
+    u8g2.setDrawColor(0);
+  }
+  drawBmp(98, iconY, bmp_back);
+  u8g2.setDrawColor(1);
+
+  // ── Progress bar ─────────────────────────────────────────────────────────
+  // Fixed positions — does not shift based on text width, so math is stable.
+  //
+  //  Layout (all within x=26..127, y=42..63):
+  //    Row 42-48 : outer frame box
+  //    Row 49    : gap
+  //    Row 50-57 : elapsed label (left) + remaining label (right)
+  //
+  //  Bar spans x=26 to x=127  (101 px wide, 101-2=99 inner fill pixels)
+  //  Bar is 5px tall.
+
+  const uint8_t BAR_X  = 26;
+  const uint8_t BAR_Y  = 42;
+  const uint8_t BAR_W  = 101;
+  const uint8_t BAR_H  = 5;
+  const uint8_t INNER  = BAR_W - 2;  // 99 fill pixels
+
+  // Compute elapsed — only advance millis() counter while actually playing
+  unsigned long elapsedMs = pausedElapsed;
+  if (playing && trackStartTime > 0)
+    elapsedMs += millis() - trackStartTime;
+
+  unsigned long durationMs = (unsigned long)trackDurationS * 1000UL;
+  if (durationMs == 0) durationMs = 1;          // guard div/0
+  if (elapsedMs > durationMs) elapsedMs = durationMs;
+
+  // Draw the hollow outer frame
+  u8g2.drawFrame(BAR_X, BAR_Y, BAR_W, BAR_H);
+
+  // Fill proportional to elapsed / duration
+  uint8_t filled = (uint8_t)(((unsigned long)INNER * elapsedMs) / durationMs);
+  if (filled > 0)
+    u8g2.drawBox(BAR_X + 1, BAR_Y + 1, filled, BAR_H - 2);
+
+  // Time labels below the bar
+  u8g2.setFont(u8g2_font_4x6_tf);
+  char buf[6];
+
+  unsigned long eS = elapsedMs / 1000UL;
+  unsigned long rS = (durationMs - elapsedMs) / 1000UL;
+
+  // Elapsed on the left
+  sprintf_P(buf, PSTR("%lu:%02lu"), eS / 60UL, eS % 60UL);
+  u8g2.setCursor(BAR_X, BAR_Y + BAR_H + 8);
+  u8g2.print(buf);
+
+  // Remaining on the right, right-aligned to bar end
+  sprintf_P(buf, PSTR("%lu:%02lu"), rS / 60UL, rS % 60UL);
+  uint8_t rw = u8g2.getStrWidth(buf);
+  u8g2.setCursor(BAR_X + BAR_W - rw, BAR_Y + BAR_H + 8);
+  u8g2.print(buf);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  Settings screen
+// ─────────────────────────────────────────────────────────────────────────────
+void drawSettings() {
+  drawSideBar();
+  drawTopBar();
+
+  u8g2.setFont(u8g2_font_glasstown_nbp_tf);
+  u8g2.setCursor(30, 11);
+  u8g2.print(F("Settings"));
+  u8g2.drawLine(27, 13, 127, 13);
+
+  // Volume
+  u8g2.setCursor(27, 30);
+  u8g2.print(F("Vol:"));
+  if (selection == 1 && !inSideMenuSelection) {
+    u8g2.drawRBox(66, 21, 22, 11, 2);
+    u8g2.setDrawColor(0);
+  }
+  u8g2.setCursor(70, 30);
+  u8g2.print(volume);
+  u8g2.setDrawColor(1);
+
+  // EQ
+  u8g2.setCursor(27, 46);
+  u8g2.print(F("EQ:"));
+  if (selection == 2 && !inSideMenuSelection) {
+    u8g2.drawRBox(66, 37, 44, 11, 2);
+    u8g2.setDrawColor(0);
+  }
+  u8g2.setCursor(70, 46);
+  printEQName(eq);
+  u8g2.setDrawColor(1);
+
+  // BCK
+  u8g2.setFont(u8g2_font_4x6_tf);
+  if (selection == 4 && !inSideMenuSelection) {
+    u8g2.drawRBox(102, 54, 20, 10, 2);
+    u8g2.setDrawColor(0);
+  }
+  u8g2.setCursor(105, 63);
+  u8g2.print(F("BCK"));
+  u8g2.setDrawColor(1);
+}
