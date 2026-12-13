@@ -10,7 +10,12 @@ It now runs on an ESP32 (LILYGO T-Display) with a scroll wheel, Bluetooth and a 
 - PCM5102A DAC board with a 3.5 mm jack
 - 3.3 V microSD breakout and a FAT32 card
 - 3.7 V LiPo, hookup wire, USB-C data cable
-
+## Battery and charging
+The T-Display charges the battery by itself whenever USB-C is connected.
+- Use a protected single-cell 3.7 V LiPo, around 1100 mAh, with a 1.25 mm 2-pin plug.
+- Check that the red wire matches the + marking on the board before plugging in. Reversed polarity can damage the board.
+- Optional: put a small slide switch in the red wire. It must be on to charge.
+- Don't use a puffy or damaged battery, and don't let the case crush it.
 ## Wiring
 | From | T-Display pin |
 |---|---|
